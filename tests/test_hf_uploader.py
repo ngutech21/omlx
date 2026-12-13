@@ -8,11 +8,13 @@ import struct
 import time
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import pytest
 from huggingface_hub.errors import LocalTokenNotFoundError
+from huggingface_hub.utils import _xet_progress_reporting
 
 from omlx._version import __version__
 from omlx.admin import routes as admin_routes
@@ -592,6 +594,43 @@ class TestHFUploaderTaskLifecycle:
 
         tasks = uploader.get_tasks()
         assert len(tasks) == 1
+
+    @pytest.mark.asyncio
+    async def test_xet_byte_progress_reaches_task(self, model_dirs):
+        oq_path = str(Path(model_dirs[0]) / "Llama-3B-oQ4")
+        uploader = HFUploader(model_dirs=model_dirs)
+        seen = []
+
+        def fake_upload_folder(**kwargs):
+            reporter = _xet_progress_reporting.XetUploadProgressReporter()
+            reporter.update_progress(
+                SimpleNamespace(
+                    total_bytes=1000,
+                    total_bytes_completed=500,
+                    total_bytes_completion_rate=None,
+                    total_transfer_bytes=800,
+                    total_transfer_bytes_completed=200,
+                    total_transfer_bytes_completion_rate=None,
+                ),
+                {},
+            )
+            reporter.close()
+            seen.append(task.progress)
+
+        with patch("huggingface_hub.HfApi") as mock_api_cls:
+            mock_api = mock_api_cls.return_value
+            mock_api.create_repo.return_value = None
+            mock_api.upload_folder.side_effect = fake_upload_folder
+
+            task = await uploader.start_upload(
+                model_path=oq_path,
+                repo_id="user/Llama-3B-oQ4",
+                token="hf_token",
+            )
+            await _wait_for_upload_status(task, UploadStatus.COMPLETED)
+
+        assert seen == [54.5]
+        assert task.progress == 100.0
 
     @pytest.mark.asyncio
     async def test_duplicate_upload_rejected(self, model_dirs):

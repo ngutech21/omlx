@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 from huggingface_hub.errors import LocalTokenNotFoundError
+from huggingface_hub.utils import _xet_progress_reporting
 
 from ..model_discovery import CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS
 from ..oq import (
@@ -33,6 +34,20 @@ from ..oqh import format as oqh_format
 from ..patches.minimax_m3_dspark import bundled_dspark_path
 
 logger = logging.getLogger(__name__)
+
+_HubXetUploadReporter = _xet_progress_reporting.XetUploadProgressReporter
+
+
+def _xet_reporter_for(task: "UploadTask") -> type:
+    class _TaskReporter(_HubXetUploadReporter):
+        def update_progress(self, group_report, item_reports: dict):
+            super().update_progress(group_report, item_reports)
+            if group_report.total_bytes:
+                task.progress = 10.0 + 89.0 * (
+                    group_report.total_bytes_completed / group_report.total_bytes
+                )
+
+    return _TaskReporter
 
 
 def _format_size(size_bytes: int) -> str:
@@ -772,13 +787,23 @@ class HFUploader:
                 # upload_folder is blocking; run in thread
                 task.progress = 10.0  # Signal that upload has started
 
-                await asyncio.to_thread(
-                    api.upload_folder,
-                    folder_path=str(model_path),
-                    repo_id=task.repo_id,
-                    token=token,
-                    commit_message=f"Upload {task.model_name} via oMLX",
+                # upload_folder takes no progress callback; hub looks this
+                # name up per call, and _upload_sem keeps uploads one at a time.
+                _xet_progress_reporting.XetUploadProgressReporter = (
+                    _xet_reporter_for(task)
                 )
+                try:
+                    await asyncio.to_thread(
+                        api.upload_folder,
+                        folder_path=str(model_path),
+                        repo_id=task.repo_id,
+                        token=token,
+                        commit_message=f"Upload {task.model_name} via oMLX",
+                    )
+                finally:
+                    _xet_progress_reporting.XetUploadProgressReporter = (
+                        _HubXetUploadReporter
+                    )
 
                 if task_id in self._cancelled:
                     return
